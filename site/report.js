@@ -205,6 +205,33 @@ async function downloadReport() {
   link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),60000);
 }
+const storeKey='steam-replay:v1';
+function reports() {
+  try {
+    const items=JSON.parse(localStorage.getItem(storeKey)||'[]');
+    const fresh=items.filter(item=>item.until>Date.now() && item.data?.games?.length);
+    if(fresh.length!==items.length) localStorage.setItem(storeKey,JSON.stringify(fresh));
+    return fresh;
+  } catch {return [];}
+}
+async function getReport(url,c) {
+  const key=url.split(/[?#]/)[0].replace(/\/+$/,'');
+  const hit=reports().find(item=>item.key===key);
+  if(hit) return hit.data;
+  const response=await fetch('api/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  if([429,503].includes(response.status)) throw new Error(c.busy);
+  if([400,422].includes(response.status)) throw new Error(c.invalid);
+  if(!response.ok) throw new Error(c.failed);
+  const data=await response.json();
+  const ttl=Math.min(3600,Number(response.headers.get('X-Report-TTL')));
+  if(ttl>0){
+    const entry={key,data,until:Date.now()+ttl*1000};
+    try {
+      localStorage.setItem(storeKey,JSON.stringify([entry,...reports().filter(item=>item.key!==key)].slice(0,12)));
+    } catch { /* 浏览器禁用存储时仍可显示报告。 */ }
+  }
+  return data;
+}
 async function start() {
   const config = await load('report.json');
   const c=config.copy;
@@ -228,9 +255,7 @@ async function start() {
     status.textContent=c.loading;
     submit.disabled=input.disabled=true;
     try {
-      const response=await fetch('api/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:input.value.trim()})});
-      if(!response.ok){status.textContent=[400,422].includes(response.status)?c.invalid:c.failed;return;}
-      const data=await response.json();
+      const data=await getReport(input.value.trim(),c);
       const tags=data.tags.map(([id,weight])=>[config.tagNames[id] || c.unknownTag,weight]);
       root.replaceChildren();
       const actions=box(root,'actions');
@@ -256,8 +281,7 @@ async function start() {
       };
     } catch(error) {
       root.replaceChildren(entry);
-      status.textContent=c.failed;
-      console.error(error);
+      status.textContent=[c.busy,c.invalid].includes(error.message)?error.message:c.failed;
     } finally {submit.disabled=input.disabled=false;}
   };
   if(url){history.replaceState(null,'',location.pathname);form.requestSubmit();}

@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import html
 import json
 import re
@@ -10,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Body, FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -19,9 +21,52 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / 'cache'
 COVERS = CACHE / 'covers'
 COVERS.mkdir(parents=True, exist_ok=True)
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+TTL = 3600
+WORKERS = 3
+QUEUE = 6
+slots = asyncio.Semaphore(WORKERS)
+jobs = {}
+images = ThreadPoolExecutor(5)
+cover_locks = [Lock() for _ in range(64)]
+
+
+def cleanup():
+    now = time.time()
+    for folder, pattern, age in [(CACHE,'*.json',TTL),(CACHE,'*.tmp',TTL),(COVERS,'*.webp',30*86400)]:
+        for path in folder.glob(pattern):
+            with suppress(OSError):
+                if now-path.stat().st_mtime <= age:
+                    continue
+                if folder == COVERS:
+                    if not path.stem.isdecimal():
+                        continue
+                    with cover_locks[int(path.stem) % len(cover_locks)]:
+                        if now-path.stat().st_mtime > age:
+                            path.unlink()
+                else:
+                    path.unlink()
+
+
+async def sweep():
+    while True:
+        await asyncio.to_thread(cleanup)
+        await asyncio.sleep(TTL)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*list(jobs.values()), return_exceptions=True)
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/steam/covers', StaticFiles(directory=COVERS))
-lock = Lock()
 
 
 class NoRedirect(http.HTTPRedirectHandler):
@@ -65,16 +110,23 @@ def read_replay(code,year):
 
 def cover(item):
     gid = int(item['appid'])
+    with cover_locks[gid % len(cover_locks)]:
+        return cached_cover(gid,item)
+
+
+def cached_cover(gid,item):
     asset = item.get('assets',{}).get('library_capsule','library_600x900.jpg')
     if not re.fullmatch(r'[A-Za-z0-9_/-]+\.jpg',asset):
         return None
     path = COVERS / f'{gid}.webp'
-    if not path.exists():
+    if path.exists():
+        path.touch(exist_ok=True)
+    else:
         url = f'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{gid}/{asset}'
         try:
             with Image.open(BytesIO(fetch(url))) as img:
                 img.thumbnail((600,900))
-                tmp = path.with_suffix('.tmp')
+                tmp = CACHE / (uuid4().hex+'.tmp')
                 img.save(tmp,'WEBP',quality=90)
                 tmp.replace(path)
         except (OSError,ValueError):
@@ -112,10 +164,9 @@ def parse(page,year):
         name = items.get(gid,{}).get('info',{}).get('name') or f'Steam App {gid}'
         return dict(appid=gid, name=name, hours=secs[gid]/3600, sessions=g['total_sessions'], new=g['new_this_year'], genre='')
     top = list(map(game, sorted(games,key=lambda g:-secs[g['appid']])[:10]))
-    with ThreadPoolExecutor(5) as pool:
-        results = pool.map(cover,[items.get(g['appid'],g) for g in top])
-        for entry,image in zip(top,results):
-            entry['cover'] = image
+    results = images.map(cover,[items.get(g['appid'],g) for g in top])
+    for entry,image in zip(top,results):
+        entry['cover'] = image
     new = [g for g in games if g['new_this_year']]
     hours = sum(secs.values())/3600
     nh = sum(secs[g['appid']] for g in new)/3600
@@ -131,35 +182,81 @@ def parse(page,year):
         tags=[['#'+str(g['tag_id']),g['tag_weight']] for g in p['tag_stats']['stats'][:8]])
 
 
-from fastapi import Body
+def player_key(code):
+    alphabet = 'bcdfghjkmnpqrtvw'
+    if re.fullmatch(f'[{alphabet}]{{1,8}}',code):
+        digits = code.translate(str.maketrans(alphabet,'0123456789abcdef'))
+        return str(76561197960265728 + int(digits,16))
+    return code
+
+
+def cached(path):
+    try:
+        remaining = int(TTL - (time.time()-path.stat().st_mtime))
+        if remaining > 0:
+            return json.loads(path.read_text(encoding='utf8')), remaining
+    except (OSError,ValueError):
+        pass
+    return None
+
+
+def build(path,year,code):
+    try:
+        result = parse(read_replay(code,year),year)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError) as exc:
+        raise HTTPException(502) from exc
+    if not all(g['cover'] for g in result['games']):
+        return result, 0
+    tmp = CACHE / (uuid4().hex+'.tmp')
+    tmp.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
+    tmp.replace(path)
+    return result, TTL
+
+
+def busy():
+    return HTTPException(503, 'busy', headers={'Retry-After':'10'})
+
+
+async def run_job(path,year,code):
+    try:
+        try:
+            await asyncio.wait_for(slots.acquire(), timeout=20)
+        except TimeoutError:
+            raise busy()
+        try:
+            return await asyncio.to_thread(build,path,year,code)
+        finally:
+            slots.release()
+    finally:
+        jobs.pop(path,None)
 
 
 @app.post('/steam/api/report')
-def generate(response: Response, url: str = Body(embed=True, max_length=2048)):
-    return report(url, response)
+async def generate(response: Response, url: str = Body(embed=True, max_length=2048)):
+    return await report(url,response)
 
 
 @app.get('/steam/api/report')
-def report(url: str,response: Response):
+async def report(url: str,response: Response):
     year,code = parse_url(url)
-    path = CACHE / f'{year}-{code}.json'
+    path = CACHE / f'{year}-{player_key(code)}.json'
     response.headers['Cache-Control']='no-store'
-    with lock:
-        if path.exists() and time.time()-path.stat().st_mtime < 3600:
-            response.headers['X-Report-Cache']='hit'
-            return json.loads(path.read_text(encoding='utf8'))
-        try:
-            page = read_replay(code,year)
-            result = parse(page,year)
-        except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError) as exc:
-            print('Steam:',type(exc).__name__,str(exc)[:100],flush=True)
-            raise HTTPException(502) from exc
-        response.headers['X-Report-Cache']='miss'
-        if all(g['cover'] for g in result['games']):
-            tmp = CACHE / (uuid4().hex+'.tmp')
-            tmp.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
-            tmp.replace(path)
-        return result
+    hit = cached(path)
+    if hit:
+        source = 'hit'
+        result,remaining = hit
+    else:
+        task = jobs.get(path)
+        source = 'shared'
+        if task is None:
+            if len(jobs) >= WORKERS + QUEUE:
+                raise busy()
+            source = 'miss'
+            task = jobs[path] = asyncio.create_task(run_job(path,year,code))
+        result,remaining = await asyncio.shield(task)
+    response.headers['X-Report-Cache']=source
+    response.headers['X-Report-TTL']=str(remaining)
+    return result
 
 
 @app.get('/steam/')

@@ -54,11 +54,11 @@ location ^~ /steam/ {
 }
 ```
 
-执行 `sudo nginx -t && sudo systemctl reload nginx`，然后访问站点的 `/steam/`。生产环境建议启用 HTTPS 并对 `/steam/api/report` 限流。当前版本按顺序生成报告，大量请求会排队。
+执行 `sudo nginx -t && sudo systemctl reload nginx`，然后访问站点的 `/steam/`。生产环境建议启用 HTTPS 并对 `/steam/api/report` 限流。使用单个 Uvicorn 进程时，最多同时生成 3 份报告，另有 6 个排队名额。队列满或排队超过 20 秒返回 503。同一玩家同一年度的重复请求共享任务，缓存命中不排队。
 
 ## 数据和缓存
 
 - `server.py` 读取公开回顾，汇总每月游戏秒数，下载排行榜封面并转换成 WebP。
 - `site/report.json` 保存中文文案和标签字典。`site/report.js` 渲染报告并在浏览器中导出图片。
-- `cache/` 保存生成的报告和封面。完整报告缓存一小时，过期后再次请求会重新获取，旧文件不会自动清理。请勿公开缓存目录或将其提交到 Git。
+- `cache/` 保存生成的报告和封面。完整报告缓存一小时，浏览器最多保留 12 条，按服务器剩余有效期复用。服务启动时及每小时清理过期报告和临时文件、30 天未复用的封面。请勿公开缓存目录或将其提交到 Git。
 - Steam 页面结构变化可能导致解析失败。本项目并非 Steam 官方服务。
